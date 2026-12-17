@@ -117,6 +117,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: apple-archives
@@ -129,9 +132,9 @@ jobs:
         run: |
           set -eu
           printf '%s' "$APPLE_PLAN" > "$RUNNER_TEMP/plan.json"
-          python3 -B bootstrap.py
-          python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
-          python3 -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json" --dry-run
+          python -B bootstrap.py
+          python -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+          python -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json" --dry-run
           cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
           cd "$RUNNER_TEMP/archives"
           echo "digest=$(sha256sum -- *.tgz | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -157,6 +160,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: apple-archives
@@ -169,14 +175,14 @@ jobs:
           set -eu
           printf '%s' "$APPLE_PLAN" > "$RUNNER_TEMP/plan.json"
           (cd "$RUNNER_TEMP/archives" && test "$(sha256sum -- *.tgz | sha256sum | cut -d' ' -f1)" = "$EXPECTED")
-          python3 -B bootstrap.py
-          python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+          python -B bootstrap.py
+          python -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
       - name: Publish missing versions and read back the assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          python3 -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json"
+          python -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json"
           cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

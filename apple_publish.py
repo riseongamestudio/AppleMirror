@@ -327,19 +327,29 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--doctor", action="store_true")
     args = parser.parse_args(argv)
+    stage = "load-tooling"
     try:
         tooling = trusted_tooling()
+        stage = "create-producer"
         validator = AppleValidator(tooling)
         producer = mirror.Producer((*tooling[:2], validator),
             mirror.GitHub(REPOSITORY, run=hidden_run), mirror.Http())
         producer.mode = "doctor" if args.doctor else "dry-run" if args.dry_run else "publish"
+        stage = "verify-and-publish"
         return execute(args.inputdir, args.plan, producer)
     except Exception as error:
         # Do not copy untrusted input bytes/paths or arbitrary exception strings into logs.
+        # Never serialize exception messages, environment values or file paths.
+        frames = []
+        tb = error.__traceback__
+        while tb:
+            frames.append((Path(tb.tb_frame.f_code.co_filename).name, tb.tb_lineno))
+            tb = tb.tb_next
         receipt = dict(schemaVersion=1, partial=True, indexRequest="INDEX_NOT_REQUESTED",
             summary=dict(discovered=0, existing=0, mirrored=0, rejected=0, failed=1, **{"404": 0}),
             packages=[], errors=[dict(code=getattr(error, "code", "E_INPUT"),
-                message="Adapter initialization failed; inspect trusted deployment and bounded inputs")])
+                stage=stage, exception=type(error).__name__, frames=frames[-6:],
+                message="Apple validation failed. See stage and code locations.")])
         mirror.save(receipt, RECEIPT, SUMMARY)
         print(json.dumps(receipt["errors"][0]), file=sys.stderr)
         return 1

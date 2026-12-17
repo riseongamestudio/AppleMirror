@@ -460,6 +460,11 @@ raise SystemExit(code)
         text=(self.folder/app.RECEIPT).read_text()
         self.assertNotIn('sensitive-fixture-value',text)
         self.assertTrue(json.loads(text)['partial'])
+        diagnostic = json.loads(text)['errors'][0]
+        self.assertEqual(diagnostic['stage'], 'load-tooling')
+        self.assertEqual(diagnostic['exception'], 'RuntimeError')
+        self.assertTrue(diagnostic['frames'])
+        self.assertTrue(all('/' not in name and chr(92) not in name for name, _ in diagnostic['frames']))
 
     def test_tooling_identity_rejected_before_loading_modules(self):
         with patch.object(app,'MIRROR_HASH','0'*64),patch.object(mirror,'load_tooling') as loader:
