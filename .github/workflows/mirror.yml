@@ -1,0 +1,96 @@
+name: Mirror
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository != 'riseongamestudio/MirrorTemplate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HAS_INDEX_TOKEN: ${{ secrets.UPM_INDEX_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read the reviewed tooling revision
+        id: pin
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          pin = json.loads(Path('tooling-pin.json').read_bytes())
+          assert pin['repository'] == 'riseongamestudio/upm'
+          assert re.fullmatch(r'[0-9a-f]{40}', pin['sha'])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('sha=' + pin['sha'] + '\n')
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: riseongamestudio/upm
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .riseon-tooling
+          persist-credentials: false
+      - name: Verify tooling before installing dependencies
+        run: python3 mirror.py --verify-tooling
+      - run: python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+      - name: Mirror packages
+        id: producer
+        run: python3 mirror.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Request Index for verified uploads
+        if: always() && steps.producer.outcome != 'skipped'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.UPM_INDEX_TOKEN }}
+        run: |
+          if [ ! -f mirror-receipt.json ]; then
+            echo '::warning::No producer receipt; Index was not requested.'
+            exit 0
+          fi
+          status=INDEX_NOT_REQUESTED
+          mirrored=$(python3 -c 'import json; print(json.load(open("mirror-receipt.json"))["summary"]["mirrored"])')
+          if [ "$mirrored" -gt 0 ]; then
+            if [ "$HAS_INDEX_TOKEN" = true ]; then
+              if timeout 120s gh workflow run index.yml --repo riseongamestudio/upm; then
+                status=INDEX_REQUESTED
+              else
+                status=INDEX_REQUEST_FAILED
+                echo '::warning::Index dispatch failed; registry maintainer can run Index manually.'
+              fi
+            else
+              echo '::warning::UPM_INDEX_TOKEN unavailable; run Index manually or wait for its schedule.'
+            fi
+          fi
+          python3 mirror.py --record-index "$status"
+      - name: Show producer summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f mirror-summary.md ]; then
+            cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Producer did not write a receipt. Check setup logs.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve producer diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirror-receipt
+          path: |
+            mirror-receipt.json
+            mirror-summary.md
+          if-no-files-found: warn

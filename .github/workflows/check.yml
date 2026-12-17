@@ -1,0 +1,53 @@
+name: Check mirror contract
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read tooling pin
+        id: pin
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          pin = json.loads(Path('tooling-pin.json').read_bytes())
+          assert pin['repository'] == 'riseongamestudio/upm'
+          assert re.fullmatch(r'[0-9a-f]{40}', pin['sha'])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('sha=' + pin['sha'] + '\n')
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: riseongamestudio/upm
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .riseon-tooling
+          persist-credentials: false
+      - run: python mirror.py --verify-tooling
+      - run: python -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+      - run: python -B -m unittest discover -s tests -v
+      - run: python -B examples/fixture_adapter.py --receipt fixture-receipt.json --summary fixture-summary.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-receipt-${{ matrix.os }}
+          path: |
+            fixture-receipt.json
+            fixture-summary.md
