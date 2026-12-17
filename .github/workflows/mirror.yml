@@ -1,96 +1,189 @@
-name: Mirror
-
+name: Mirror Apple Unity plug-ins
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: '37 3 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify missing archives without publishing
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: mirror
+  group: apple-mirror
   cancel-in-progress: false
 
 jobs:
-  mirror:
-    if: github.repository != 'riseongamestudio/MirrorTemplate'
+  discover:
+    if: github.repository == 'riseongamestudio/AppleMirror' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      HAS_INDEX_TOKEN: ${{ secrets.UPM_INDEX_TOKEN != '' }}
+    timeout-minutes: 8
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      needed: ${{ steps.plan.outputs.needed }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.11'
-      - name: Read the reviewed tooling revision
-        id: pin
-        shell: bash
+          persist-credentials: false
+      - name: Resolve the upstream release and inspect immutable assets
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          python3 -B discover.py --plan "$RUNNER_TEMP/plan.json"
           python3 - <<'PY'
           import json, os, re
           from pathlib import Path
-          pin = json.loads(Path('tooling-pin.json').read_bytes())
-          assert pin['repository'] == 'riseongamestudio/upm'
-          assert re.fullmatch(r'[0-9a-f]{40}', pin['sha'])
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('sha=' + pin['sha'] + '\n')
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'plan.json').read_bytes())
+          assert re.fullmatch('[0-9a-f]{40}', plan['sha'])
+          assert type(plan['needed']) is bool
+          compact = json.dumps(plan, separators=(',', ':'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print('sha=' + plan['sha'], file=f)
+              print('needed=' + json.dumps(plan['needed']), file=f)
+              print('plan=' + compact, file=f)
+          print(compact)
           PY
-      - uses: actions/checkout@v4
+
+  contract:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    uses: ./.github/workflows/check.yml
+
+  native:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      APPLE_ADHOC_SIGN: "1"
+      APPLE_SHA: ${{ needs.discover.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: riseongamestudio/upm
-          ref: ${{ steps.pin.outputs.sha }}
-          path: .riseon-tooling
           persist-credentials: false
-      - name: Verify tooling before installing dependencies
-        run: python3 mirror.py --verify-tooling
-      - run: python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
-      - name: Mirror packages
-        id: producer
-        run: python3 mirror.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apple/unityplugins
+          ref: ${{ needs.discover.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+      - name: Compile and inspect device, simulator and Mac binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          xcodebuild -version
+          test "$(git -C upstream rev-parse HEAD)" = "$APPLE_SHA"
+          bash native-build.sh "$GITHUB_WORKSPACE/upstream" "$RUNNER_TEMP/apple-build"
+          bash inspect-native.sh "$GITHUB_WORKSPACE/upstream"
+          python3 -B pack-built.py "$GITHUB_WORKSPACE/upstream" "$RUNNER_TEMP/archives" > "$RUNNER_TEMP/pack-result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-archives
+          path: ${{ runner.temp }}/archives/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: native-diagnostics
+          path: |
+            ${{ runner.temp }}/apple-build/*.json
+            ${{ runner.temp }}/apple-build/logs/*.txt
+            ${{ runner.temp }}/archives/archives.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Show build failures
+        if: failure()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP/apple-build/logs/"*.log; do
+            if [[ -f "$f" ]]; then tail -n 35 "$f"; fi
+          done
+
+  validate:
+    needs: [discover, contract, native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-archives
+          path: ${{ runner.temp }}/archives
+      - name: Check both UPM archives before any release
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Request Index for verified uploads
-        if: always() && steps.producer.outcome != 'skipped'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.UPM_INDEX_TOKEN }}
+          APPLE_PLAN: ${{ needs.discover.outputs.plan }}
         run: |
-          if [ ! -f mirror-receipt.json ]; then
-            echo '::warning::No producer receipt; Index was not requested.'
-            exit 0
-          fi
-          status=INDEX_NOT_REQUESTED
-          mirrored=$(python3 -c 'import json; print(json.load(open("mirror-receipt.json"))["summary"]["mirrored"])')
-          if [ "$mirrored" -gt 0 ]; then
-            if [ "$HAS_INDEX_TOKEN" = true ]; then
-              if timeout 120s gh workflow run index.yml --repo riseongamestudio/upm; then
-                status=INDEX_REQUESTED
-              else
-                status=INDEX_REQUEST_FAILED
-                echo '::warning::Index dispatch failed; registry maintainer can run Index manually.'
-              fi
-            else
-              echo '::warning::UPM_INDEX_TOKEN unavailable; run Index manually or wait for its schedule.'
-            fi
-          fi
-          python3 mirror.py --record-index "$status"
-      - name: Show producer summary
+          set -eu
+          printf '%s' "$APPLE_PLAN" > "$RUNNER_TEMP/plan.json"
+          python3 -B bootstrap.py
+          python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+          python3 -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json" --dry-run
+          cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/archives"
+          echo "digest=$(sha256sum -- *.tgz | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        shell: bash
-        run: |
-          if [ -f mirror-summary.md ]; then
-            cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Producer did not write a receipt. Check setup logs.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Preserve producer diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: mirror-receipt
+          name: apple-validated-receipt
           path: |
             mirror-receipt.json
             mirror-summary.md
+          retention-days: 7
+          if-no-files-found: warn
+
+  publish:
+    needs: [discover, validate]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-archives
+          path: ${{ runner.temp }}/archives
+      - name: Bind the validated archives and trusted release plan
+        env:
+          EXPECTED: ${{ needs.validate.outputs.digest }}
+          APPLE_PLAN: ${{ needs.discover.outputs.plan }}
+        run: |
+          set -eu
+          printf '%s' "$APPLE_PLAN" > "$RUNNER_TEMP/plan.json"
+          (cd "$RUNNER_TEMP/archives" && test "$(sha256sum -- *.tgz | sha256sum | cut -d' ' -f1)" = "$EXPECTED")
+          python3 -B bootstrap.py
+          python3 -m pip install -r .riseon-tooling/tools/riseon/requirements.txt
+      - name: Publish missing versions and read back the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          python3 -B apple_publish.py "$RUNNER_TEMP/archives" --plan "$RUNNER_TEMP/plan.json"
+          cat mirror-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: apple-receipt
+          path: |
+            mirror-receipt.json
+            mirror-summary.md
+          retention-days: 7
           if-no-files-found: warn

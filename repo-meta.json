@@ -1,9 +1,7 @@
 {
-  "description": "A template for creating a RiseOn source mirror repository.",
+  "description": "Apple Core and GameKit for Unity, built from Apple source with GitHub Actions.",
   "topics": [
-    "template",
-    "unity",
-    "upm"
+    "package"
   ],
   "homepage": ""
 }
